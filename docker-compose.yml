@@ -1,0 +1,122 @@
+version: "3.9"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Somatek — İzleme & Kontrol Paneli
+# Tek komutla başlatma:  docker compose up -d --build
+# Panel adresi:          http://localhost
+# ──────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── 1. MQTT Broker (Mosquitto) ──────────────────────────────────────────────
+  mosquitto:
+    build:
+      context: ./broker
+      dockerfile: Dockerfile
+    container_name: somatek-mqtt
+    ports:
+      - "1883:1883"      # Dahili & ESP32 bağlantısı
+    environment:
+      MQTT_BACKEND_USER: ${MQTT_BACKEND_USER:-backend}
+      MQTT_BACKEND_PASS: ${MQTT_BACKEND_PASS:?.env dosyasinda ayarlayin}
+      MQTT_DEVICE_USER:  ${MQTT_DEVICE_USER:-device_001}
+      MQTT_DEVICE_PASS:  ${MQTT_DEVICE_PASS:?.env dosyasinda ayarlayin}
+    volumes:
+      - mosquitto_data:/mosquitto/data
+    restart: unless-stopped
+    networks:
+      - somatek
+
+  # ── 2. Veritabanı (PostgreSQL) ──────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: somatek-db
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB:       somatek
+      POSTGRES_USER:     somatek
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?.env dosyasinda ayarlayin}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Migration SQL — container ilk kez başlarken otomatik çalışır
+      - ./backend/src/db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U somatek -d somatek"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - somatek
+
+  # ── 3. Backend (Node.js) ────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: somatek-backend
+    environment:
+      NODE_ENV:      production
+      PORT:          3000
+      # Veritabanı
+      DATABASE_URL:  postgresql://somatek:${POSTGRES_PASSWORD}@postgres:5432/somatek
+      # MQTT — mosquitto container'ının adı host olarak kullanılır
+      MQTT_HOST:         mosquitto
+      MQTT_PORT:         1883
+      MQTT_USERNAME:     ${MQTT_BACKEND_USER:-backend}
+      MQTT_PASSWORD:     ${MQTT_BACKEND_PASS}
+      MQTT_CLIENT_ID:    somatek-backend
+      # JWT (panel auth için — panel login gerektirmiyor ama API korumalı)
+      JWT_SECRET:        ${JWT_SECRET:?.env dosyasinda ayarlayin}
+      JWT_EXPIRES_IN:    30d
+      # Otomatik seed — ilk başlatmada admin ve cihaz oluşturulur
+      ADMIN_EMAIL:       ${ADMIN_EMAIL:-admin@somatek.local}
+      ADMIN_PASSWORD:    ${ADMIN_PASSWORD:?.env dosyasinda ayarlayin}
+      DEFAULT_DEVICE_ID:       ${DEFAULT_DEVICE_ID:-device_001}
+      DEFAULT_DEVICE_NAME:     ${DEFAULT_DEVICE_NAME:-Cihaz 1}
+      DEFAULT_DEVICE_LOCATION: ${DEFAULT_DEVICE_LOCATION:-Ana Depo}
+      # Ödeme & kredi
+      LITERS_PER_TL:     ${LITERS_PER_TL:-1.0}
+      FRONTEND_URL:      http://localhost
+    volumes:
+      - backend_uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+    networks:
+      - somatek
+
+  # ── 4. İzleme Paneli (React → Nginx) ───────────────────────────────────────
+  panel:
+    build:
+      context: ./panel
+      dockerfile: Dockerfile
+    container_name: somatek-panel
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - somatek
+
+# ── Kalıcı Veri Hacimleri ──────────────────────────────────────────────────
+volumes:
+  mosquitto_data:
+  postgres_data:
+  backend_uploads:
+
+# ── İç Ağ ──────────────────────────────────────────────────────────────────
+networks:
+  somatek:
+    driver: bridge
